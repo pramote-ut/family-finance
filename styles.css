@@ -952,3 +952,4 @@ dialog::backdrop { background: rgba(24,54,47,.4); backdrop-filter: blur(4px); }
 .ck-static { cursor: default; }
 .ck-addtx { padding: 4px 10px; font-size: .8rem; min-height: 0; }
 .ck-more { margin-top: 10px; font-size: .85rem; }
+.ck-found { color: var(--good); font-size: .8rem; font-weight: 600; }

@@ -190,7 +190,9 @@ async function loadMonth() {
     renderDashboard();
     $('#last-updated').textContent = new Date().toLocaleString('th-TH', { day: 'numeric', month: 'short', year: '2-digit', hour: '2-digit', minute: '2-digit' });
     renderList();
+    state.ckEarly = null; // รายการอาจเปลี่ยน: โหลดรายการก่อนรอบเริ่มใหม่
     renderChecklist();
+    loadEarlyTxs();
   } catch (err) {
     toast(err.message);
   }
@@ -1158,6 +1160,7 @@ async function loadPlan() {
     state.plan = await api('plan', { month: state.month });
     renderPlan();
     renderChecklist();
+    loadEarlyTxs();
   } catch (err) { toast(err.message); }
 }
 
@@ -1359,7 +1362,8 @@ function checklistItems(d) {
 function renderChecklist() {
   const d = state.plan;
   if (!d) return;
-  renderPaidSuggestions(d);
+  const match = matchPayments();
+  renderPaidSuggestions(match);
   const items = checklistItems(d);
   const t0 = today();
   const paid = items.filter(x => x.paid);
@@ -1385,6 +1389,7 @@ function renderChecklist() {
       <button type="button" class="ck-main" data-ckedit="${esc(b.id)}">
         <span class="ck-name">${esc(b.name)}</span>
         <span class="ck-sub">${isPaid ? 'จ่ายแล้ว ' + esc(shortTh(b.lastPaid)) : 'ครบกำหนด ' + esc(shortTh(b.dueDate))} · ${esc(repeatText(b))}${termText(b)}${b.member ? ' · ' + esc(b.member) : ''}</span>
+        ${!isPaid && match.found[b.id] ? `<span class="ck-found">พบรายการจ่าย ${esc(shortTh(match.found[b.id].date))} · ${money(match.found[b.id].amount)} — กดช่องติ๊กได้เลย</span>` : ''}
       </button>
       <span class="ck-right"><span class="ck-amt">${money(b.amount)}</span>${isPaid ? '<span class="pill-s green">จ่ายแล้ว</span>' : duePill(dayIndex(b.dueDate, t0))}</span>
     </li>`).join('') +
@@ -1398,31 +1403,66 @@ const billHits = (b, cp) => {
   const k = normName(b.keyword), n = normName(b.name);
   return !!cp && ((k && cp.includes(k)) || (n && cp.includes(n)));
 };
-/** รายจ่ายในรอบที่ยังไม่มีรายการเช็กลิสต์รองรับ (ผู้รับเดียวกันหลายยอด เช่น บัตรกรุงไทย 2 ใบ นับแยกกัน) */
-function uncoveredTxs(showAll) {
-  const bills = (state.plan && state.plan.bills) || [];
-  const txs = (state.txs || []).filter(t => t.type === 'expense' && !t.fund && (showAll || BILL_LIKE.test(t.category || '')));
-  const out = [];
-  groupBy(txs, t => normName(t.counterparty)).forEach(g => {
-    const left = g.items.slice();
-    bills.filter(b => billHits(b, g.key)).forEach(b => {
-      if (!left.length) return;
-      let bi = 0;
-      left.forEach((t, i) => { if (Math.abs(t.amount - b.amount) < Math.abs(left[bi].amount - b.amount)) bi = i; });
-      left.splice(bi, 1);
-    });
-    out.push(...left);
-  });
-  return out.sort((a, b) => (b.date + (b.time || '')).localeCompare(a.date + (a.time || '')));
+const EARLY_DAYS = 7; // จ่ายก่อนรอบเริ่มไม่เกินกี่วัน ให้นับเป็นของรอบนี้
+const shiftDays = (iso, n) => { const d = new Date(iso + 'T00:00:00Z'); d.setUTCDate(d.getUTCDate() + n); return d.toISOString().slice(0, 10); };
+/** รายการจ่ายช่วง EARLY_DAYS วันสุดท้ายของรอบก่อน (เช่น รอบเริ่มวันที่ 28 แต่จ่ายไปวันที่ 27) */
+async function loadEarlyTxs() {
+  const key = state.month;
+  if (document.body.dataset.view !== 'checklist' || (state.ckEarly && state.ckEarly.key === key)) return;
+  const [y, m] = key.split('-').map(Number);
+  const from = shiftDays(periodRange(key).from, -EARLY_DAYS);
+  try {
+    const list = await api('list', { month: isoUTC(y, m - 2, 1).slice(0, 7) });
+    if (state.month !== key) return;
+    state.ckEarly = { key, txs: (list || []).filter(t => t.date >= from).map(t => ({ ...t, early: true })) };
+    renderChecklist();
+  } catch { /* โหลดไม่ได้ก็แสดงเฉพาะรายการในรอบ */ }
 }
+function checklistTxs() {
+  const early = state.ckEarly && state.ckEarly.key === state.month ? state.ckEarly.txs : [];
+  return [...early, ...(state.txs || [])].filter(t => t.type === 'expense' && !t.fund);
+}
+/**
+ * จับคู่รายการจ่ายกับรายการเช็กลิสต์ (ผู้รับเดียวกันหลายยอด เช่น บัตรกรุงไทย 2 ใบ นับแยกกัน)
+ * found: รายการที่ยังไม่ติ๊กแต่เจอรายการจ่ายที่น่าจะใช่ · left: รายการจ่ายที่ยังไม่มีในเช็กลิสต์
+ */
+function matchPayments() {
+  const d = state.plan;
+  const bills = (d && d.bills) || [];
+  const items = d ? checklistItems(d) : [];
+  const paidIds = new Set(items.filter(x => x.paid).map(x => x.b.id));
+  const openIds = new Set(items.filter(x => !x.paid).map(x => x.b.id));
+  const left = checklistTxs();
+  const byName = (b, t) => billHits(b, normName(t.counterparty));
+  const byAmount = (b, t) => BILL_LIKE.test(t.category || '') && Math.abs(t.amount - b.amount) <= Math.max(1, b.amount * 0.005);
+  const take = (b, ok) => {
+    let bi = -1;
+    left.forEach((t, i) => { if (ok(b, t) && (bi < 0 || Math.abs(t.amount - b.amount) < Math.abs(left[bi].amount - b.amount))) bi = i; });
+    return bi < 0 ? null : left.splice(bi, 1)[0];
+  };
+  const found = {};
+  bills.filter(b => paidIds.has(b.id)).forEach(b => take(b, byName) || take(b, byAmount));
+  const open = bills.filter(b => openIds.has(b.id));
+  open.forEach(b => { const t = take(b, byName); if (t) found[b.id] = t; });
+  open.filter(b => !found[b.id]).forEach(b => { const t = take(b, byAmount); if (t) found[b.id] = t; });
+  bills.filter(b => !paidIds.has(b.id) && !openIds.has(b.id)).forEach(b => take(b, byName));
+  left.sort((a, b) => (b.date + (b.time || '')).localeCompare(a.date + (a.time || '')));
+  return { found, left };
+}
+function uncoveredTxs(showAll, match) {
+  return (match || matchPayments()).left.filter(t => showAll || BILL_LIKE.test(t.category || ''));
+}
+// จ่ายก่อนรอบเริ่ม: ตั้งวันครบกำหนดเป็นวันเริ่มรอบ เพื่อให้นับเป็นงวดของรอบนี้
 const txToBill = t => ({
-  name: t.counterparty || t.category || 'รายจ่าย', amount: t.amount, dueDate: t.date, repeat: 'monthly', everyMonths: 1,
+  name: t.counterparty || t.category || 'รายจ่าย', amount: t.amount,
+  dueDate: t.early ? periodRange(state.month).from : t.date, repeat: 'monthly', everyMonths: 1,
   termMonths: 0, category: t.category || '', member: t.member || '', fund: '', keyword: t.counterparty || '', note: '',
 });
 let ckShowAllTx = false;
-function renderPaidSuggestions() {
-  const list = uncoveredTxs(ckShowAllTx);
-  const anyOther = !ckShowAllTx && uncoveredTxs(true).length > list.length;
+function renderPaidSuggestions(match) {
+  match = match || matchPayments();
+  const list = uncoveredTxs(ckShowAllTx, match);
+  const anyOther = !ckShowAllTx && uncoveredTxs(true, match).length > list.length;
   $('#ck-from-tx-card').hidden = !list.length && !anyOther && !ckShowAllTx;
   $('#ck-add-all').hidden = !list.length;
   $('#ck-show-all-tx').textContent = ckShowAllTx ? 'แสดงเฉพาะหมวดบิล/สินเชื่อ' : 'แสดงรายจ่ายหมวดอื่นด้วย';
@@ -1431,7 +1471,7 @@ function renderPaidSuggestions() {
       <span class="cico">${catIcon(t.category)}</span>
       <span class="ck-main ck-static">
         <span class="ck-name">${esc(t.counterparty || t.category)}</span>
-        <span class="ck-sub">จ่าย ${esc(shortTh(t.date))} · ${esc(t.category || '')}${t.member ? ' · ' + esc(t.member) : ''}</span>
+        <span class="ck-sub">จ่าย ${esc(shortTh(t.date))}${t.early ? ' (ก่อนรอบเริ่ม)' : ''} · ${esc(t.category || '')}${t.member ? ' · ' + esc(t.member) : ''}</span>
       </span>
       <span class="ck-right"><span class="ck-amt">${money(t.amount)}</span><button type="button" class="ghost ck-addtx" data-addtx="${esc(t.id)}">＋ เพิ่ม</button></span>
     </li>`).join('') : '<li class="empty">รายจ่ายรอบนี้อยู่ในเช็กลิสต์ครบแล้ว</li>';
@@ -1455,7 +1495,7 @@ async function markNewBillsPaid(saved) {
 $('#ck-from-tx').addEventListener('click', e => {
   const btn = e.target.closest('[data-addtx]');
   if (!btn) return;
-  const t = state.txs.find(x => String(x.id) === btn.dataset.addtx);
+  const t = checklistTxs().find(x => String(x.id) === btn.dataset.addtx);
   if (!t) return;
   openBill(txToBill(t));
   billFromTx = true;
@@ -1499,7 +1539,8 @@ $('#ck-list').addEventListener('click', async e => {
   const box = e.target.closest('[data-ckpay]');
   if (!box) return;
   const b = state.plan.bills.find(x => x.id === box.dataset.ckpay);
-  if (!b || !confirm(`ติ๊กว่า "${b.name}" จ่ายแล้ว?` + (b.repeat === 'once' ? '' : ' ระบบจะเลื่อนวันครบกำหนดไปรอบถัดไป'))) return;
+  const f = matchPayments().found[b && b.id];
+  if (!b || !confirm(`ติ๊กว่า "${b.name}" จ่ายแล้ว?` + (f ? ` (พบรายการจ่าย ${shortTh(f.date)} ${money(f.amount)})` : '') + (b.repeat === 'once' ? '' : ' ระบบจะเลื่อนวันครบกำหนดไปรอบถัดไป'))) return;
   box.disabled = true;
   box.closest('.ck-row').classList.add('paid');
   try {
